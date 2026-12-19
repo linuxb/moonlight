@@ -1,0 +1,786 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+LAB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${RDMA_LAB_STATE_DIR:-${LAB_ROOT}/.lab}"
+IMAGE_DIR="${STATE_DIR}/images"
+NODE_DIR="${STATE_DIR}/nodes"
+SSH_DIR="${STATE_DIR}/ssh"
+
+NODE_A="${RDMA_LAB_NODE_A:-rdma-a}"
+NODE_B="${RDMA_LAB_NODE_B:-rdma-b}"
+VM_CPUS="${RDMA_LAB_CPUS:-4}"
+VM_MEMORY="${RDMA_LAB_MEMORY:-6G}"
+VM_DISK="${RDMA_LAB_DISK:-25G}"
+SSH_WAIT_SECONDS="${RDMA_LAB_SSH_WAIT_SECONDS:-600}"
+SSH_PORT_A="${RDMA_LAB_SSH_PORT_A:-2222}"
+SSH_PORT_B="${RDMA_LAB_SSH_PORT_B:-2223}"
+DATA_PORT="${RDMA_LAB_DATA_PORT:-19000}"
+DATA_IP_A="${RDMA_LAB_DATA_IP_A:-10.77.0.1}"
+DATA_IP_B="${RDMA_LAB_DATA_IP_B:-10.77.0.2}"
+DATA_PREFIX="${RDMA_LAB_DATA_PREFIX:-30}"
+LESSON01_PORT="${RDMA_LAB_LESSON01_PORT:-7400}"
+LESSON01_ROUNDS="${RDMA_LAB_LESSON01_ROUNDS:-10000}"
+LESSON01_TRACE_ROUNDS="${RDMA_LAB_LESSON01_TRACE_ROUNDS:-1000}"
+LESSON01_PAYLOAD="${RDMA_LAB_LESSON01_PAYLOAD:-64}"
+LESSON01_REPEATS="${RDMA_LAB_LESSON01_REPEATS:-3}"
+LESSON01_NODELAY="${RDMA_LAB_LESSON01_NODELAY:-true}"
+
+BASE_IMAGE="${RDMA_LAB_BASE_IMAGE:-${IMAGE_DIR}/noble-server-cloudimg-arm64.img}"
+IMAGE_URL="${RDMA_LAB_IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img}"
+SUMS_URL="${RDMA_LAB_SUMS_URL:-https://cloud-images.ubuntu.com/noble/current/SHA256SUMS}"
+QEMU="${RDMA_LAB_QEMU:-/opt/homebrew/bin/qemu-system-aarch64}"
+QEMU_IMG="${RDMA_LAB_QEMU_IMG:-/opt/homebrew/bin/qemu-img}"
+FIRMWARE="${RDMA_LAB_FIRMWARE:-/opt/homebrew/share/qemu/edk2-aarch64-code.fd}"
+SSH_KEY="${SSH_DIR}/id_ed25519"
+
+usage() {
+  cat <<EOF
+Usage: ./labctl <command>
+
+Commands:
+  up          Create, start, and provision both QEMU VMs
+  provision   Install packages and configure Soft-RoCE on both VMs
+  verify      Verify socket-network connectivity, RXE, verbs, and RDMA-CM
+  bench       Run TCP and verbs microbenchmarks
+  nfs-up      Configure NFS/TCP and NFS/RDMA
+  nfs-bench   Compare NFS/TCP and NFS/RDMA with fio
+  lesson-01   Run repeated TCP comparisons, syscall evidence, and a visual report
+  roadmap     Show the learning roadmap without starting VMs
+  report DIR  Rebuild a lesson 01 report from saved evidence
+  status      Show VM, network, and RDMA status
+  shell-a     Open an SSH shell on ${NODE_A} via localhost:${SSH_PORT_A}
+  shell-b     Open an SSH shell on ${NODE_B} via localhost:${SSH_PORT_B}
+  stop        Stop both VMs without deleting disks
+  destroy     Permanently delete both VM disks (requires confirmation)
+
+Networking is deliberately VPN-safe:
+  management: QEMU slirp -> 127.0.0.1:${SSH_PORT_A}/${SSH_PORT_B}
+  data plane: ${DATA_IP_A}/${DATA_PREFIX} <-> ${DATA_IP_B}/${DATA_PREFIX}
+              over a localhost QEMU socket; no macOS route or bridge is added
+EOF
+}
+
+require_tools() {
+  local tool
+  for tool in "$QEMU" "$QEMU_IMG" hdiutil ssh scp ssh-keygen curl shasum; do
+    if [[ "$tool" == */* ]]; then
+      [[ -x "$tool" ]] || {
+        echo "Required executable not found: ${tool}" >&2
+        echo "Install QEMU with: brew install qemu" >&2
+        exit 1
+      }
+    elif ! command -v "$tool" >/dev/null 2>&1; then
+      echo "Required command not found: ${tool}" >&2
+      exit 1
+    fi
+  done
+
+  if ! "$QEMU" -machine virt -netdev help 2>&1 | grep -qx 'user'; then
+    echo "This QEMU build lacks the user/slirp network backend." >&2
+    echo "Install the Homebrew build with: brew install qemu" >&2
+    exit 1
+  fi
+}
+
+node_path() {
+  printf '%s/%s' "$NODE_DIR" "$1"
+}
+
+node_port() {
+  case "$1" in
+    "$NODE_A") printf '%s' "$SSH_PORT_A" ;;
+    "$NODE_B") printf '%s' "$SSH_PORT_B" ;;
+    *) echo "Unknown node: $1" >&2; return 2 ;;
+  esac
+}
+
+node_ip() {
+  case "$1" in
+    "$NODE_A") printf '%s' "$DATA_IP_A" ;;
+    "$NODE_B") printf '%s' "$DATA_IP_B" ;;
+    *) echo "Unknown node: $1" >&2; return 2 ;;
+  esac
+}
+
+node_mgmt_mac() {
+  case "$1" in
+    "$NODE_A") printf '%s' '52:54:00:aa:00:01' ;;
+    "$NODE_B") printf '%s' '52:54:00:bb:00:01' ;;
+  esac
+}
+
+node_data_mac() {
+  case "$1" in
+    "$NODE_A") printf '%s' '52:54:00:aa:00:02' ;;
+    "$NODE_B") printf '%s' '52:54:00:bb:00:02' ;;
+  esac
+}
+
+pid_alive() {
+  local pid_file
+  pid_file="$(node_path "$1")/qemu.pid"
+  [[ -s "$pid_file" ]] || return 1
+
+  local pid
+  pid="$(<"$pid_file")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" >/dev/null 2>&1
+}
+
+ensure_ssh_key() {
+  mkdir -p "$SSH_DIR"
+  if [[ ! -f "$SSH_KEY" ]]; then
+    ssh-keygen -q -t ed25519 -N '' -C 'rdma-lab' -f "$SSH_KEY"
+  fi
+}
+
+ensure_base_image() {
+  mkdir -p "$IMAGE_DIR"
+  if [[ -f "$BASE_IMAGE" ]]; then
+    "$QEMU_IMG" check -q "$BASE_IMAGE"
+    return
+  fi
+
+  local partial="${BASE_IMAGE}.partial"
+  local sums="${IMAGE_DIR}/SHA256SUMS"
+  echo "Downloading Ubuntu 24.04 ARM64 cloud image..."
+  curl -fL --retry 3 -o "$partial" "$IMAGE_URL"
+  curl -fL --retry 3 -o "$sums" "$SUMS_URL"
+
+  local expected actual
+  expected="$(awk '$2 == "*noble-server-cloudimg-arm64.img" || $2 == "noble-server-cloudimg-arm64.img" {print $1; exit}' "$sums")"
+  actual="$(shasum -a 256 "$partial" | awk '{print $1}')"
+  if [[ -z "$expected" || "$actual" != "$expected" ]]; then
+    echo "Ubuntu image checksum verification failed." >&2
+    echo "expected=${expected:-missing}" >&2
+    echo "actual=${actual}" >&2
+    exit 1
+  fi
+
+  mv "$partial" "$BASE_IMAGE"
+  "$QEMU_IMG" check -q "$BASE_IMAGE"
+}
+
+make_seed() {
+  local node="$1"
+  local dir ip mgmt_mac data_mac public_key
+  dir="$(node_path "$node")"
+  ip="$(node_ip "$node")"
+  mgmt_mac="$(node_mgmt_mac "$node")"
+  data_mac="$(node_data_mac "$node")"
+  public_key="$(<"${SSH_KEY}.pub")"
+
+  mkdir -p "$dir/seed"
+
+  cat >"$dir/seed/meta-data" <<EOF
+instance-id: ${node}
+local-hostname: ${node}
+EOF
+
+  cat >"$dir/seed/user-data" <<EOF
+#cloud-config
+users:
+  - name: ubuntu
+    gecos: RDMA Lab
+    groups: [adm, sudo]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ${public_key}
+ssh_pwauth: false
+disable_root: true
+growpart:
+  mode: auto
+  devices: ['/']
+resize_rootfs: true
+EOF
+
+  cat >"$dir/seed/network-config" <<EOF
+version: 2
+ethernets:
+  management:
+    match:
+      macaddress: "${mgmt_mac}"
+    set-name: mgmt0
+    dhcp4: true
+    dhcp6: false
+  rdma-data:
+    match:
+      macaddress: "${data_mac}"
+    set-name: rdma0
+    addresses:
+      - ${ip}/${DATA_PREFIX}
+    dhcp4: false
+    dhcp6: false
+    link-local: []
+EOF
+
+  hdiutil makehybrid \
+    -o "$dir/seed.iso" \
+    "$dir/seed" \
+    -iso \
+    -joliet \
+    -default-volume-name cidata \
+    -ov >/dev/null
+}
+
+ensure_node() {
+  local node="$1"
+  local dir disk
+  dir="$(node_path "$node")"
+  disk="$dir/root.qcow2"
+  mkdir -p "$dir"
+
+  if [[ ! -f "$disk" ]]; then
+    echo "${node}: creating ${VM_DISK} copy-on-write disk"
+    "$QEMU_IMG" create \
+      -q \
+      -f qcow2 \
+      -F qcow2 \
+      -b "$BASE_IMAGE" \
+      "$disk" \
+      "$VM_DISK"
+  fi
+
+  make_seed "$node"
+}
+
+port_available() {
+  local port="$1"
+  if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "TCP port ${port} is already in use." >&2
+    return 1
+  fi
+}
+
+start_node() {
+  local node="$1"
+  pid_alive "$node" && return 0
+
+  local dir port mgmt_mac data_mac
+  dir="$(node_path "$node")"
+  port="$(node_port "$node")"
+  mgmt_mac="$(node_mgmt_mac "$node")"
+  data_mac="$(node_data_mac "$node")"
+
+  [[ -f "$dir/root.qcow2" ]] || {
+    echo "${node}: disk is missing; run ./labctl up" >&2
+    return 1
+  }
+
+  port_available "$port"
+  if [[ "$node" == "$NODE_A" ]]; then
+    port_available "$DATA_PORT"
+  fi
+
+  local data_netdev
+  if [[ "$node" == "$NODE_A" ]]; then
+    data_netdev="socket,id=data,listen=127.0.0.1:${DATA_PORT}"
+  else
+    data_netdev="socket,id=data,connect=127.0.0.1:${DATA_PORT}"
+  fi
+
+  echo "${node}: starting (SSH 127.0.0.1:${port})"
+  "$QEMU" \
+    -name "$node" \
+    -machine virt,gic-version=3 \
+    -accel hvf \
+    -cpu host \
+    -smp "$VM_CPUS" \
+    -m "$VM_MEMORY" \
+    -drive "file=${FIRMWARE},if=pflash,format=raw,readonly=on" \
+    -device virtio-scsi-pci,id=scsi0 \
+    -drive "file=${dir}/root.qcow2,if=none,format=qcow2,discard=unmap,id=hda" \
+    -device scsi-hd,drive=hda,bus=scsi0.0 \
+    -drive "file=${dir}/seed.iso,media=cdrom,format=raw,readonly=on" \
+    -netdev "user,id=management,hostfwd=tcp:127.0.0.1:${port}-:22" \
+    -device "virtio-net-pci,netdev=management,mac=${mgmt_mac}" \
+    -netdev "$data_netdev" \
+    -device "virtio-net-pci,netdev=data,mac=${data_mac}" \
+    -serial "file:${dir}/serial.log" \
+    -display none \
+    -daemonize \
+    -pidfile "$dir/qemu.pid"
+}
+
+start_all() {
+  if pid_alive "$NODE_B" && ! pid_alive "$NODE_A"; then
+    stop_node "$NODE_B"
+  fi
+  start_node "$NODE_A"
+  sleep 1
+  start_node "$NODE_B"
+}
+
+ssh_args() {
+  local node="$1"
+  local port
+  port="$(node_port "$node")"
+  SSH_ARGS=(
+    -p "$port"
+    -i "$SSH_KEY"
+    -o IdentitiesOnly=yes
+    -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null
+    -o LogLevel=ERROR
+    -o ConnectTimeout=5
+    ubuntu@127.0.0.1
+  )
+}
+
+ssh_node() {
+  local node="$1"
+  shift
+  ssh_args "$node"
+  ssh "${SSH_ARGS[@]}" "$@"
+}
+
+scp_to_node() {
+  local node="$1"
+  local source="$2"
+  local destination="$3"
+  local port
+  port="$(node_port "$node")"
+
+  scp \
+    -P "$port" \
+    -i "$SSH_KEY" \
+    -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR \
+    "$source" \
+    "ubuntu@127.0.0.1:${destination}"
+}
+
+wait_for_ssh() {
+  local node="$1"
+  local elapsed
+
+  for ((elapsed = 0; elapsed < SSH_WAIT_SECONDS; elapsed += 5)); do
+    if ssh_node "$node" true >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 5
+  done
+
+  echo "Cannot reach ${node} on localhost:$(node_port "$node") after ${SSH_WAIT_SECONDS}s." >&2
+  echo "Serial log: $(node_path "$node")/serial.log" >&2
+  return 1
+}
+
+ensure_running() {
+  local node="$1"
+  if ! pid_alive "$node"; then
+    start_all
+  fi
+  wait_for_ssh "$node"
+}
+
+provision_node() {
+  local node="$1"
+  ensure_running "$node"
+  echo "${node}: waiting for cloud-init"
+  ssh_node "$node" sudo cloud-init status --wait
+  echo "${node}: provisioning RDMA packages and RXE on rdma0"
+  scp_to_node "$node" "$LAB_ROOT/guest/provision.sh" /tmp/rdma-lab-provision.sh
+  ssh_node "$node" sudo bash /tmp/rdma-lab-provision.sh rdma0
+}
+
+prepare_results_dir() {
+  local timestamp
+  timestamp="$(TZ=Asia/Singapore date +%Y%m%d-%H%M%S)-$$"
+  RESULTS_DIR="$LAB_ROOT/results/$timestamp"
+  mkdir -p "$RESULTS_DIR"
+}
+
+run_pair() {
+  local label="$1"
+  local server_command="$2"
+  local client_command="$3"
+  local server_log="$RESULTS_DIR/${label}-server.log"
+  local client_log="$RESULTS_DIR/${label}-client.log"
+  local server_pid client_rc server_rc
+
+  echo
+  echo "== ${label} =="
+  ssh_node "$NODE_A" "$server_command" >"$server_log" 2>&1 &
+  server_pid=$!
+  sleep 2
+
+  set +e
+  ssh_node "$NODE_B" "$client_command" | tee "$client_log"
+  client_rc="${PIPESTATUS[0]}"
+  wait "$server_pid"
+  server_rc=$?
+  set -e
+
+  if [[ "$client_rc" -ne 0 || "$server_rc" -ne 0 ]]; then
+    echo "${label} failed; inspect ${server_log} and ${client_log}" >&2
+    return 1
+  fi
+}
+
+cmd_up() {
+  require_tools
+  ensure_ssh_key
+  ensure_base_image
+  ensure_node "$NODE_A"
+  ensure_node "$NODE_B"
+  start_all
+  wait_for_ssh "$NODE_A"
+  wait_for_ssh "$NODE_B"
+  provision_node "$NODE_A"
+  provision_node "$NODE_B"
+  cmd_status
+}
+
+cmd_provision() {
+  start_all
+  provision_node "$NODE_A"
+  provision_node "$NODE_B"
+}
+
+cmd_verify() {
+  start_all
+  wait_for_ssh "$NODE_A"
+  wait_for_ssh "$NODE_B"
+
+  echo "Data network: ${NODE_A}=${DATA_IP_A}/${DATA_PREFIX}, ${NODE_B}=${DATA_IP_B}/${DATA_PREFIX}"
+  ssh_node "$NODE_A" ping -c 2 "$DATA_IP_B"
+  ssh_node "$NODE_B" ping -c 2 "$DATA_IP_A"
+
+  echo
+  echo "${NODE_A}: RDMA device"
+  ssh_node "$NODE_A" sudo ibv_devinfo -d rxe0
+  echo
+  echo "${NODE_B}: RDMA device"
+  ssh_node "$NODE_B" sudo ibv_devinfo -d rxe0
+
+  prepare_results_dir
+  run_pair \
+    "rping" \
+    "sudo timeout 20 rping -s -a ${DATA_IP_A} -C 10 -V -v" \
+    "sudo rping -c -a ${DATA_IP_A} -I ${DATA_IP_B} -C 10 -V -v"
+
+  echo
+  echo "Verification passed. Logs: ${RESULTS_DIR}"
+}
+
+cmd_bench() {
+  start_all
+  wait_for_ssh "$NODE_A"
+  wait_for_ssh "$NODE_B"
+  prepare_results_dir
+
+  run_pair \
+    "tcp-iperf3" \
+    "timeout 20 iperf3 -s -1 -B ${DATA_IP_A}" \
+    "iperf3 -c ${DATA_IP_A} -B ${DATA_IP_B} -t 5 -P 1"
+
+  run_pair \
+    "rdma-write-bw" \
+    "sudo timeout 30 ib_write_bw -d rxe0 -F -R --report_gbits -D 5" \
+    "sudo ib_write_bw -d rxe0 -F -R --report_gbits -D 5 ${DATA_IP_A}"
+
+  run_pair \
+    "rdma-write-lat" \
+    "sudo timeout 30 ib_write_lat -d rxe0 -F -R -n 5000" \
+    "sudo ib_write_lat -d rxe0 -F -R -n 5000 ${DATA_IP_A}"
+
+  echo
+  echo "Benchmarks completed. Results: ${RESULTS_DIR}"
+  echo "Reminder: RXE numbers are functional/relative data, not hardware-RDMA performance."
+}
+
+cmd_nfs_up() {
+  start_all
+  wait_for_ssh "$NODE_A"
+  wait_for_ssh "$NODE_B"
+
+  scp_to_node "$NODE_A" "$LAB_ROOT/guest/nfs-server.sh" /tmp/rdma-lab-nfs-server.sh
+  scp_to_node "$NODE_B" "$LAB_ROOT/guest/nfs-client.sh" /tmp/rdma-lab-nfs-client.sh
+
+  echo "${NODE_A}: configuring NFS server for ${DATA_IP_B}"
+  ssh_node "$NODE_A" sudo bash /tmp/rdma-lab-nfs-server.sh "$DATA_IP_B"
+
+  echo "${NODE_B}: mounting ${DATA_IP_A} over TCP and RDMA"
+  ssh_node "$NODE_B" sudo bash /tmp/rdma-lab-nfs-client.sh "$DATA_IP_A"
+}
+
+run_fio() {
+  local transport="$1"
+  local mountpoint="$2"
+  local output="$RESULTS_DIR/nfs-${transport}.json"
+  local port
+  case "$transport" in
+    tcp) port=2049 ;;
+    rdma) port=20049 ;;
+    *) echo "Unknown NFS transport: ${transport}" >&2; return 2 ;;
+  esac
+
+  echo
+  echo "== NFS/${transport} fio =="
+  ssh_node "$NODE_B" \
+    "sudo umount /mnt/nfs-rdma 2>/dev/null || true; \
+     sudo umount /mnt/nfs-tcp 2>/dev/null || true; \
+     sudo mount -t nfs -o vers=4.2,proto=${transport},port=${port},nosharecache \
+       ${DATA_IP_A}:/srv/rdma-lab ${mountpoint}; \
+     findmnt ${mountpoint}"
+  ssh_node "$NODE_B" sudo fio \
+    "--name=nfs-${transport}" \
+    "--filename=${mountpoint}/fio-${transport}.dat" \
+    --rw=write \
+    --bs=1M \
+    --size=512M \
+    --ioengine=libaio \
+    --iodepth=16 \
+    --direct=1 \
+    --invalidate=1 \
+    --group_reporting \
+    --output-format=json >"$output"
+  echo "Saved ${output}"
+}
+
+cmd_nfs_bench() {
+  start_all
+  wait_for_ssh "$NODE_B"
+  ssh_node "$NODE_A" "grep -q '^rdma 20049$' /proc/fs/nfsd/portlist" || {
+    echo "NFS/RDMA server is not configured. Run ./labctl nfs-up first." >&2
+    exit 1
+  }
+
+  prepare_results_dir
+  run_fio "tcp" /mnt/nfs-tcp
+  run_fio "rdma" /mnt/nfs-rdma
+
+  echo
+  echo "NFS comparison completed. Results: ${RESULTS_DIR}"
+  echo "The server export is tmpfs, so results emphasize the protocol/CPU path."
+}
+
+install_lesson01_node() {
+  local node="$1"
+  local remote_dir="/home/ubuntu/rdma-lab/lesson01"
+
+  ssh_node "$node" "mkdir -p ${remote_dir}/src"
+  scp_to_node \
+    "$node" \
+    "$LAB_ROOT/demos/lesson01-tcp-baseline/Cargo.toml" \
+    "${remote_dir}/Cargo.toml"
+  scp_to_node \
+    "$node" \
+    "$LAB_ROOT/demos/lesson01-tcp-baseline/src/main.rs" \
+    "${remote_dir}/src/main.rs"
+  echo "${node}: building lesson 01 Rust demo"
+  ssh_node "$node" "cd ${remote_dir} && cargo build --release"
+}
+
+run_lesson01_case() {
+  local label="$1" mode="$2" payload="$3" repeat="$4"
+  local prefix="$RESULTS_DIR/lesson01-${label}-r${repeat}"
+  local remote_binary="/home/ubuntu/rdma-lab/lesson01/target/release/tcp-baseline"
+  local remote_samples="/home/ubuntu/rdma-lab/lesson01/samples.csv"
+  local server_pid client_rc trace_rc server_rc
+  local args="--server ${DATA_IP_A}:${LESSON01_PORT} --payload ${payload} --nodelay ${LESSON01_NODELAY} --write-mode ${mode}"
+  echo "Case=${label} repeat=${repeat} mode=${mode} payload=${payload}"
+  ssh_node "$NODE_A" \
+    "timeout 120 ${remote_binary} server --bind ${DATA_IP_A}:${LESSON01_PORT} --connections 2 --write-mode ${mode}" \
+    >"${prefix}-server.log" 2>&1 &
+  server_pid=$!
+  sleep 1
+  set +e
+  ssh_node "$NODE_B" \
+    "timeout 110 ${remote_binary} client ${args} --rounds ${LESSON01_ROUNDS} --samples ${remote_samples}" \
+    2>&1 | tee "${prefix}-client.log"
+  client_rc="${PIPESTATUS[0]}"
+  if [[ "$client_rc" -eq 0 ]]; then
+    ssh_node "$NODE_B" "cat ${remote_samples}" >"${prefix}-samples.csv"
+    client_rc=$?
+  fi
+  ssh_node "$NODE_B" \
+    "timeout 110 strace -c -e trace=read,write,sendto,recvfrom,sendmsg,recvmsg,connect,socket,close ${remote_binary} client ${args} --rounds ${LESSON01_TRACE_ROUNDS} --warmup 0" \
+    2>&1 | tee "${prefix}-strace.log"
+  trace_rc="${PIPESTATUS[0]}"
+  wait "$server_pid"
+  server_rc=$?
+  set -e
+  if [[ "$client_rc" -ne 0 || "$trace_rc" -ne 0 || "$server_rc" -ne 0 ]]; then
+    echo "Case failed; raw evidence: ${prefix}-*.log" >&2
+    return 1
+  fi
+}
+
+cmd_lesson_01() {
+  [[ "$LESSON01_REPEATS" =~ ^[1-9][0-9]*$ ]] || {
+    echo "RDMA_LAB_LESSON01_REPEATS must be a positive integer" >&2; return 2;
+  }
+  [[ "$LESSON01_PAYLOAD" =~ ^[1-9][0-9]*$ && "$LESSON01_PAYLOAD" -le 4194304 ]] || {
+    echo "RDMA_LAB_LESSON01_PAYLOAD must be in 1..4194304" >&2; return 2;
+  }
+  [[ "$LESSON01_NODELAY" == true || "$LESSON01_NODELAY" == false ]] || {
+    echo "RDMA_LAB_LESSON01_NODELAY must be true or false" >&2; return 2;
+  }
+  # Preserve the experiment failure and attempt shutdown even on errors or interruption.
+  trap 'rc=$?; trap - EXIT; cmd_stop || rc=1; exit "$rc"' EXIT
+  start_all
+  wait_for_ssh "$NODE_A"
+  wait_for_ssh "$NODE_B"
+  local node repeat
+  for node in "$NODE_A" "$NODE_B"; do
+    if ! ssh_node "$node" command -v cargo >/dev/null 2>&1; then
+      echo "${node}: Rust toolchain is missing; run ./labctl provision first." >&2
+      return 1
+    fi
+    install_lesson01_node "$node"
+  done
+  prepare_results_dir
+  {
+    echo "recorded_at=$(TZ=Asia/Singapore date -Iseconds)"
+    echo "fidelity=QEMU/virtio/socket; not physical HCA performance"
+    echo "repeats=$LESSON01_REPEATS rounds=$LESSON01_ROUNDS trace_rounds=$LESSON01_TRACE_ROUNDS"
+    echo "baseline_payload=$LESSON01_PAYLOAD nodelay=$LESSON01_NODELAY"
+    echo "cpus=$VM_CPUS memory=$VM_MEMORY"
+    "$QEMU" --version
+    shasum -a 256 "$LAB_ROOT/demos/lesson01-tcp-baseline/src/main.rs" "$LAB_ROOT/labctl" "$LAB_ROOT/scripts/lesson01-report.py"
+    for node in "$NODE_A" "$NODE_B"; do
+      echo "node=$node"
+      ssh_node "$node" 'uname -a; rustc --version; cargo --version; ip -brief address show rdma0; ip route; rdma link show'
+    done
+  } >"$RESULTS_DIR/lesson01-environment.log" 2>&1
+  echo "Predict whether fewer sends lower RTT; throughput may improve or regress."
+  for ((repeat=1; repeat<=LESSON01_REPEATS; repeat++)); do
+    # Alternate order to reduce systematic baseline-first bias.
+    if ((repeat % 2)); then
+      run_lesson01_case split split "$LESSON01_PAYLOAD" "$repeat"
+      run_lesson01_case coalesced coalesced "$LESSON01_PAYLOAD" "$repeat"
+    else
+      run_lesson01_case coalesced coalesced "$LESSON01_PAYLOAD" "$repeat"
+      run_lesson01_case split split "$LESSON01_PAYLOAD" "$repeat"
+    fi
+    run_lesson01_case large split 4096 "$repeat"
+  done
+  python3 "$LAB_ROOT/scripts/lesson01-report.py" "$RESULTS_DIR"
+  echo "Lesson 01 complete. Report: $RESULTS_DIR/lesson01-report.html"
+}
+
+cmd_status() {
+  local node
+  for node in "$NODE_A" "$NODE_B"; do
+    echo
+    echo "== ${node} =="
+    if ! pid_alive "$node"; then
+      echo "State: stopped"
+      continue
+    fi
+
+    echo "State: running (PID $(<"$(node_path "$node")/qemu.pid"))"
+    echo "Management: ssh ubuntu@127.0.0.1 -p $(node_port "$node")"
+    echo "Data: $(node_ip "$node")/${DATA_PREFIX} on rdma0"
+    if ssh_node "$node" true >/dev/null 2>&1; then
+      ssh_node "$node" uname -srmo
+      ssh_node "$node" ip -brief address show rdma0
+      ssh_node "$node" sudo rdma link show || true
+      ssh_node "$node" sudo ibv_devices || true
+    else
+      echo "SSH: booting or unavailable"
+    fi
+  done
+}
+
+stop_node() {
+  local node="$1"
+  local dir pid
+  dir="$(node_path "$node")"
+  if ! pid_alive "$node"; then
+    rm -f "$dir/qemu.pid"
+    return 0
+  fi
+
+  pid="$(<"$dir/qemu.pid")"
+  echo "${node}: stopping PID ${pid}"
+  if ssh_node "$node" true >/dev/null 2>&1; then
+    ssh_node "$node" sudo shutdown -h now >/dev/null 2>&1 || true
+  else
+    kill -TERM "$pid"
+  fi
+  local waited
+  for ((waited = 0; waited < 45; waited++)); do
+    if ! kill -0 "$pid" >/dev/null 2>&1; then
+      rm -f "$dir/qemu.pid"
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "${node}: guest shutdown timed out; asking QEMU to terminate." >&2
+  kill -TERM "$pid"
+  for ((waited = 0; waited < 15; waited++)); do
+    if ! kill -0 "$pid" >/dev/null 2>&1; then
+      rm -f "$dir/qemu.pid"
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "${node}: QEMU did not stop; leaving the process running." >&2
+  return 1
+}
+
+cmd_stop() {
+  stop_node "$NODE_B"
+  stop_node "$NODE_A"
+}
+
+cmd_destroy() {
+  if [[ "${RDMA_LAB_CONFIRM_DESTROY:-}" != "yes" ]]; then
+    echo "This permanently deletes ${NODE_A} and ${NODE_B} VM disks." >&2
+    echo "Re-run with RDMA_LAB_CONFIRM_DESTROY=yes." >&2
+    exit 2
+  fi
+
+  cmd_stop
+  rm -rf "$(node_path "$NODE_A")" "$(node_path "$NODE_B")"
+  echo "Deleted both VM disks. Base image, SSH key, and benchmark results were retained."
+}
+
+open_shell() {
+  local node="$1"
+  start_all
+  wait_for_ssh "$node"
+  ssh_args "$node"
+  ssh -t "${SSH_ARGS[@]}"
+}
+
+main() {
+  case "${1:-}" in
+    roadmap) cat "$LAB_ROOT/lessons/README.md"; return ;;
+    report) python3 "$LAB_ROOT/scripts/lesson01-report.py" "${2:?Usage: ./labctl report RESULTS_DIR}"; return ;;
+    help|-h|--help|"") usage; return ;;
+  esac
+  require_tools
+  case "${1:-}" in
+    up) cmd_up ;;
+    provision) cmd_provision ;;
+    verify) cmd_verify ;;
+    bench) cmd_bench ;;
+    nfs-up) cmd_nfs_up ;;
+    nfs-bench) cmd_nfs_bench ;;
+    lesson-01) cmd_lesson_01 ;;
+    status) cmd_status ;;
+    shell-a) open_shell "$NODE_A" ;;
+    shell-b) open_shell "$NODE_B" ;;
+    stop) cmd_stop ;;
+    destroy) cmd_destroy ;;
+    help|-h|--help|"") usage ;;
+    *)
+      echo "Unknown command: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
